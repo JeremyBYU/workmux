@@ -1,30 +1,411 @@
+import json
 import os
 import re
 import shlex
+import shutil
 import subprocess
 import tempfile
 import time
 import unicodedata
+from abc import ABC, abstractmethod
 from pathlib import Path
-from typing import Any, Callable, Dict, Generator, List, Optional
+from typing import Any, Callable, Dict, Generator, List, Optional, Union
 
 from dataclasses import dataclass, field
 
 import pytest
 import yaml
 
+
+# =============================================================================
+# Backend Selection for Tests
+# =============================================================================
+#
+# By default, tests run against tmux only (for CI compatibility).
+# To run tests against WezTerm:
+#   pytest --backend=wezterm tests/
+#   WORKMUX_TEST_BACKEND=wezterm pytest tests/
+#
+# To run against both backends:
+#   pytest --backend=tmux,wezterm tests/
+#
+# Tests automatically skip if the required backend is not installed.
+# =============================================================================
+
+
+# =============================================================================
+# Multiplexer Environment Abstraction
+# =============================================================================
+
+
+class MuxEnvironment(ABC):
+    """
+    Abstract base class for multiplexer test environments.
+
+    Provides a common interface for running tests against different
+    terminal multiplexer backends (tmux, WezTerm).
+    """
+
+    def __init__(self, tmp_path: Path):
+        self.tmp_path = tmp_path
+
+        # Create isolated home directory
+        self.home_path = self.tmp_path / "test_home"
+        self.home_path.mkdir()
+
+        # Prevent shell config issues
+        (self.home_path / ".zshrc").touch()
+
+        # Base environment setup
+        self.env = os.environ.copy()
+        self.env["TMPDIR"] = str(self.tmp_path)
+        self.env["HOME"] = str(self.home_path)
+
+        # Create fake git editor
+        fake_editor_script = self.home_path / "fake_git_editor.sh"
+        fake_editor_script.write_text(
+            "#!/bin/sh\n"
+            'if ! grep -q "^[^#]" "$1" 2>/dev/null; then\n'
+            '  echo "Test commit" > "$1"\n'
+            "fi\n"
+        )
+        fake_editor_script.chmod(0o755)
+        self.env["GIT_EDITOR"] = str(fake_editor_script)
+
+    @property
+    @abstractmethod
+    def backend_name(self) -> str:
+        """Return the backend name ('tmux' or 'wezterm')."""
+        pass
+
+    @abstractmethod
+    def start_server(self) -> None:
+        """Start the multiplexer server with an initial session."""
+        pass
+
+    @abstractmethod
+    def stop_server(self) -> None:
+        """Stop the multiplexer server and clean up resources."""
+        pass
+
+    def run_command(
+        self, cmd: list[str], check: bool = True, cwd: Optional[Path] = None
+    ):
+        """Run a generic command within the isolated environment."""
+        working_dir = cwd if cwd is not None else self.tmp_path
+        result = subprocess.run(
+            cmd,
+            cwd=working_dir,
+            env=self.env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if check and result.returncode != 0:
+            raise subprocess.CalledProcessError(
+                result.returncode, cmd, result.stdout, result.stderr
+            )
+        return result
+
+    @abstractmethod
+    def mux_command(self, args: list[str], check: bool = True):
+        """
+        Run a backend-specific command.
+
+        For tmux: `tmux -S <socket> <args>`
+        For WezTerm: `wezterm cli <args>`
+        """
+        pass
+
+    @abstractmethod
+    def list_windows(self) -> list[str]:
+        """Return a list of all window/tab names."""
+        pass
+
+    @abstractmethod
+    def capture_pane(self, window_name: str) -> Optional[str]:
+        """Capture the content of a pane in the specified window."""
+        pass
+
+    @abstractmethod
+    def send_keys(self, target: str, text: str, enter: bool = True) -> None:
+        """
+        Send text to a pane.
+
+        Args:
+            target: Window/pane identifier
+            text: Text to send
+            enter: Whether to send Enter key after text
+        """
+        pass
+
+    @abstractmethod
+    def run_shell_background(self, script: str) -> None:
+        """
+        Run a shell script in the background.
+
+        Used for commands that may kill their own window (like merge/remove).
+        """
+        pass
+
+    @abstractmethod
+    def set_session_env(self, key: str, value: str) -> None:
+        """Set an environment variable in the multiplexer session."""
+        pass
+
+
+class TmuxEnvironment(MuxEnvironment):
+    """
+    Tmux-specific test environment.
+
+    Uses a private socket file for complete isolation.
+    """
+
+    def __init__(self, tmp_path: Path):
+        super().__init__(tmp_path)
+
+        # Use short socket path to avoid macOS length limits
+        tmp_file = tempfile.NamedTemporaryFile(
+            prefix="tmux_", suffix=".sock", delete=False
+        )
+        self.socket_path = Path(tmp_file.name)
+        tmp_file.close()
+        self.socket_path.unlink()
+
+        # Ensure we don't accidentally target user's tmux
+        self.env.pop("TMUX", None)
+        self.env["TMUX_CONF"] = "/dev/null"
+
+    @property
+    def backend_name(self) -> str:
+        return "tmux"
+
+    def start_server(self) -> None:
+        """Start isolated tmux server with a 'test' session."""
+        self.mux_command(["new-session", "-d", "-s", "test"])
+
+    def stop_server(self) -> None:
+        """Kill the tmux server and clean up socket."""
+        self.mux_command(["kill-server"], check=False)
+        if self.socket_path.exists():
+            self.socket_path.unlink()
+
+    def mux_command(self, args: list[str], check: bool = True):
+        """Run tmux command with private socket."""
+        base_cmd = ["tmux", "-S", str(self.socket_path)]
+        return self.run_command(base_cmd + args, check=check)
+
+    # Alias for backward compatibility with existing tests
+    def tmux(self, args: list[str], check: bool = True):
+        """Alias for mux_command (backward compatibility)."""
+        return self.mux_command(args, check=check)
+
+    def list_windows(self) -> list[str]:
+        """List all tmux window names."""
+        result = self.mux_command(["list-windows", "-F", "#{window_name}"])
+        return [w for w in result.stdout.strip().split("\n") if w]
+
+    def capture_pane(self, window_name: str) -> Optional[str]:
+        """Capture pane content from a tmux window."""
+        result = self.mux_command(
+            ["capture-pane", "-p", "-t", window_name], check=False
+        )
+        if result.returncode == 0:
+            return result.stdout
+        return None
+
+    def send_keys(self, target: str, text: str, enter: bool = True) -> None:
+        """Send keys to a tmux pane."""
+        args = ["send-keys", "-t", target, text]
+        if enter:
+            args.append("C-m")
+        self.mux_command(args)
+
+    def run_shell_background(self, script: str) -> None:
+        """Run script in background using tmux run-shell."""
+        self.mux_command(["run-shell", "-b", script])
+
+    def set_session_env(self, key: str, value: str) -> None:
+        """Set environment variable in tmux session."""
+        self.mux_command(["set-environment", "-g", key, value])
+
+
+class WezTermEnvironment(MuxEnvironment):
+    """
+    WezTerm-specific test environment.
+
+    Uses WezTerm's CLI with a dedicated workspace for isolation.
+    Note: WezTerm doesn't support fully isolated servers like tmux sockets,
+    so we rely on workspace isolation and careful cleanup.
+    """
+
+    def __init__(self, tmp_path: Path):
+        super().__init__(tmp_path)
+
+        import uuid
+
+        self.workspace_name = f"workmux_test_{uuid.uuid4().hex[:8]}"
+        self._created_pane_ids: list[str] = []
+
+        # Remove TMUX env var to ensure we use WezTerm
+        self.env.pop("TMUX", None)
+
+        # Set backend for workmux
+        self.env["WORKMUX_BACKEND"] = "wezterm"
+
+    @property
+    def backend_name(self) -> str:
+        return "wezterm"
+
+    def start_server(self) -> None:
+        """Create a new tab in the test workspace."""
+        result = self.run_command(
+            [
+                "wezterm",
+                "cli",
+                "spawn",
+                "--new-window",
+                "--workspace",
+                self.workspace_name,
+                "--cwd",
+                str(self.tmp_path),
+            ],
+            check=True,
+        )
+        pane_id = result.stdout.strip()
+        self._created_pane_ids.append(pane_id)
+
+        # Set tab title to "test" for consistency with tmux
+        self.run_command(
+            ["wezterm", "cli", "set-tab-title", "--pane-id", pane_id, "test"]
+        )
+
+    def stop_server(self) -> None:
+        """Clean up all panes created during the test."""
+        for pane_id in reversed(self._created_pane_ids):
+            self.run_command(
+                ["wezterm", "cli", "kill-pane", "--pane-id", pane_id],
+                check=False,
+            )
+        self._created_pane_ids.clear()
+
+    def mux_command(self, args: list[str], check: bool = True):
+        """Run wezterm cli command."""
+        return self.run_command(["wezterm", "cli"] + args, check=check)
+
+    def _list_panes(self) -> list[dict]:
+        """Get all panes in our workspace as parsed JSON."""
+        result = self.mux_command(["list", "--format", "json"])
+        all_panes = json.loads(result.stdout)
+        return [p for p in all_panes if p.get("workspace") == self.workspace_name]
+
+    def list_windows(self) -> list[str]:
+        """List all tab titles in our workspace."""
+        panes = self._list_panes()
+        seen = set()
+        result = []
+        for p in panes:
+            title = p.get("tab_title", "")
+            if title and title not in seen:
+                seen.add(title)
+                result.append(title)
+        return result
+
+    def _find_pane_by_tab_title(self, tab_title: str) -> Optional[dict]:
+        """Find a pane by its tab title."""
+        panes = self._list_panes()
+        for p in panes:
+            if p.get("tab_title") == tab_title:
+                return p
+        return None
+
+    def capture_pane(self, window_name: str) -> Optional[str]:
+        """Capture pane content by tab title."""
+        pane = self._find_pane_by_tab_title(window_name)
+        if not pane:
+            return None
+
+        pane_id = str(pane["pane_id"])
+        result = self.mux_command(
+            ["get-text", "--pane-id", pane_id, "--escapes"], check=False
+        )
+        if result.returncode == 0:
+            return result.stdout
+        return None
+
+    def send_keys(self, target: str, text: str, enter: bool = True) -> None:
+        """Send text to a pane identified by tab title or 'test:' session prefix."""
+        if target == "test:":
+            panes = self._list_panes()
+            if panes:
+                pane_id = str(panes[0]["pane_id"])
+            else:
+                raise RuntimeError("No panes in test workspace")
+        else:
+            pane = self._find_pane_by_tab_title(target)
+            if not pane:
+                raise RuntimeError(f"Pane with tab_title '{target}' not found")
+            pane_id = str(pane["pane_id"])
+
+        self.mux_command(["send-text", "--pane-id", pane_id, "--no-paste", text])
+        if enter:
+            self.mux_command(["send-text", "--pane-id", pane_id, "--no-paste", "\r"])
+
+    def run_shell_background(self, script: str) -> None:
+        """Run script in background via nohup."""
+        bg_script = f"nohup sh -c {repr(script)} >/dev/null 2>&1 &"
+        self.send_keys("test:", bg_script, enter=True)
+
+    def set_session_env(self, key: str, value: str) -> None:
+        """Set environment variable via shell export."""
+        self.send_keys("test:", f"export {key}={repr(value)}", enter=True)
+
+
+def skip_if_backend_unavailable(backend: str):
+    """
+    Skip test if the required multiplexer backend is not available.
+
+    For tmux: Checks binary exists and `tmux -V` succeeds.
+    For WezTerm: Checks binary exists and `wezterm cli list` succeeds
+                (requires WezTerm to be running).
+
+    This ensures CI environments without WezTerm can still run tmux tests.
+    """
+    if backend == "tmux":
+        if not shutil.which("tmux"):
+            pytest.skip("tmux not installed")
+        result = subprocess.run(
+            ["tmux", "-V"], capture_output=True, text=True, check=False
+        )
+        if result.returncode != 0:
+            pytest.skip("tmux not available")
+    elif backend == "wezterm":
+        if not shutil.which("wezterm"):
+            pytest.skip("wezterm not installed")
+        result = subprocess.run(
+            ["wezterm", "cli", "list"], capture_output=True, text=True, check=False
+        )
+        if result.returncode != 0:
+            pytest.skip("wezterm not running or not available")
+
+
+# Type alias for tests that accept either backend
+MuxEnv = Union[TmuxEnvironment, WezTermEnvironment]
+
 # Default window prefix - must match src/config.rs window_prefix() default
 DEFAULT_WINDOW_PREFIX = "wm-"
+
+# Type alias for backward compatibility - tests can use either
+MuxEnv = Union[TmuxEnvironment, WezTermEnvironment]
 
 # =============================================================================
 # Shared Assertion Helpers
 # =============================================================================
 
 
-def assert_window_exists(env: "TmuxEnvironment", window_name: str) -> None:
-    """Ensure a tmux window with the provided name exists."""
-    result = env.tmux(["list-windows", "-F", "#{window_name}"])
-    existing_windows = [w for w in result.stdout.strip().split("\n") if w]
+def assert_window_exists(env: MuxEnvironment, window_name: str) -> None:
+    """Ensure a window/tab with the provided name exists."""
+    existing_windows = env.list_windows()
     assert window_name in existing_windows, (
         f"Window {window_name!r} not found. Existing: {existing_windows!r}"
     )
@@ -58,7 +439,7 @@ def assert_symlink_to(worktree_path: Path, relative_path: str) -> Path:
 
 
 def wait_for_pane_output(
-    env: "TmuxEnvironment", window_name: str, text: str, timeout: float = 2.0
+    env: MuxEnvironment, window_name: str, text: str, timeout: float = 2.0
 ) -> None:
     """Poll until the specified text appears in the pane."""
 
@@ -66,15 +447,11 @@ def wait_for_pane_output(
 
     def _has_output() -> bool:
         nonlocal final_content
-        capture_result = env.tmux(
-            ["capture-pane", "-p", "-t", window_name], check=False
-        )
-        if capture_result.returncode == 0:
-            final_content = capture_result.stdout
+        content = env.capture_pane(window_name)
+        if content is not None:
+            final_content = content
             return text in final_content
-        final_content = (
-            f"Error capturing pane for window '{window_name}':\n{capture_result.stderr}"
-        )
+        final_content = f"Error capturing pane for window '{window_name}'"
         return False
 
     if not poll_until(_has_output, timeout=timeout):
@@ -87,7 +464,7 @@ def wait_for_pane_output(
 
 
 def wait_for_file(
-    env: "TmuxEnvironment",
+    env: MuxEnvironment,
     file_path: Path,
     timeout: float = 2.0,
     *,
@@ -127,18 +504,10 @@ def wait_for_file(
             diagnostics.append(f"Debug log '{debug_log_path.name}' not found.")
 
     if window_name is not None:
-        pane_target = f"={window_name}.0"
-        pane_content = f"Could not capture pane for window '{window_name}'."
-        capture_result = env.tmux(
-            ["capture-pane", "-p", "-t", pane_target], check=False
-        )
-        if capture_result.returncode == 0:
-            pane_content = capture_result.stdout
-        else:
-            pane_content = (
-                f"{pane_content}\nError capturing pane:\n{capture_result.stderr}"
-            )
-        diagnostics.append(f"Tmux pane '{pane_target}' content:\n{pane_content}")
+        pane_content = env.capture_pane(window_name)
+        if pane_content is None:
+            pane_content = f"Could not capture pane for window '{window_name}'."
+        diagnostics.append(f"Pane '{window_name}' content:\n{pane_content}")
 
     diag_str = "\n".join(diagnostics)
     assert False, (
@@ -158,7 +527,7 @@ def prompt_file_for_branch(tmp_path: Path, branch_name: str) -> Path:
 
 
 def assert_prompt_file_contents(
-    env: "TmuxEnvironment", branch_name: str, expected_text: str
+    env: MuxEnvironment, branch_name: str, expected_text: str
 ) -> None:
     """Assert that a prompt file exists for the branch and matches the expected text."""
     prompt_file = prompt_file_for_branch(env.tmp_path, branch_name)
@@ -190,7 +559,7 @@ def configure_default_shell(shell: str | None = None) -> list[list[str]]:
 class RepoBuilder:
     """Builder pattern for setting up git repositories declaratively in tests."""
 
-    env: "TmuxEnvironment"
+    env: MuxEnvironment
     path: Path
     _files_to_add: list[str] = field(default_factory=list)
 
@@ -243,9 +612,7 @@ class RepoBuilder:
 
 
 @pytest.fixture
-def repo_builder(
-    isolated_tmux_server: "TmuxEnvironment", repo_path: Path
-) -> RepoBuilder:
+def repo_builder(isolated_tmux_server: TmuxEnvironment, repo_path: Path) -> RepoBuilder:
     """Provides a RepoBuilder for declarative git setup in tests."""
     return RepoBuilder(env=isolated_tmux_server, path=repo_path)
 
@@ -259,7 +626,7 @@ def repo_builder(
 class FakeAgentInstaller:
     """Factory for installing fake agent commands in tests."""
 
-    env: "TmuxEnvironment"
+    env: MuxEnvironment
     _bin_dir: Path | None = None
 
     @property
@@ -270,19 +637,19 @@ class FakeAgentInstaller:
         return self._bin_dir
 
     def install(self, name: str, script_body: str) -> Path:
-        """Creates a fake agent command in PATH so tmux panes can invoke it."""
+        """Creates a fake agent command in PATH so panes can invoke it."""
         script_path = self.bin_dir / name
         script_path.write_text(script_body)
         script_path.chmod(0o755)
 
         new_path = f"{self.bin_dir}:{self.env.env.get('PATH', '')}"
         self.env.env["PATH"] = new_path
-        self.env.tmux(["set-environment", "-g", "PATH", new_path])
+        self.env.set_session_env("PATH", new_path)
         return script_path
 
 
 @pytest.fixture
-def fake_agent_installer(isolated_tmux_server: "TmuxEnvironment") -> FakeAgentInstaller:
+def fake_agent_installer(isolated_tmux_server: TmuxEnvironment) -> FakeAgentInstaller:
     """Provides a factory for installing fake agent commands."""
     return FakeAgentInstaller(env=isolated_tmux_server)
 
@@ -313,88 +680,6 @@ def slugify(text: str) -> str:
     return text
 
 
-class TmuxEnvironment:
-    """
-    A helper class to manage the state of an isolated test environment.
-    It controls a dedicated tmux server via a private socket file.
-    """
-
-    def __init__(self, tmp_path: Path):
-        # The base directory for all temporary test files
-        self.tmp_path = tmp_path
-
-        # Create a dedicated home directory for the test to prevent
-        # loading the user's real shell configuration (.zshrc, .bash_history, etc.)
-        self.home_path = self.tmp_path / "test_home"
-        self.home_path.mkdir()
-
-        # Create an empty .zshrc to prevent zsh-newuser-install from running.
-        # Without this, zsh shows "Aborting... execute: touch ~/.zshrc" and hangs.
-        (self.home_path / ".zshrc").touch()
-
-        # Use a short socket path in /tmp to avoid macOS socket path length limits
-        # Create a temporary file and use its name for the socket
-        tmp_file = tempfile.NamedTemporaryFile(
-            prefix="tmux_", suffix=".sock", delete=False
-        )
-        self.socket_path = Path(tmp_file.name)
-        tmp_file.close()
-        self.socket_path.unlink()  # Remove the file, we just want the path
-
-        # Create a copy of the current environment variables
-        self.env = os.environ.copy()
-
-        # Ensure we never accidentally target the user's tmux server
-        # This prevents any subprocess from connecting to the host tmux session
-        self.env.pop("TMUX", None)
-
-        # Force temporary directory to the isolated test path.
-        # Rust's std::env::temp_dir() respects TMPDIR on Unix.
-        self.env["TMPDIR"] = str(self.tmp_path)
-
-        # Isolate the shell environment completely to prevent history pollution
-        # and other side effects from user's shell configuration
-        self.env["HOME"] = str(self.home_path)
-
-        # Prevent tmux from loading the user's real ~/.tmux.conf file
-        self.env["TMUX_CONF"] = "/dev/null"
-
-        # Create a fake git editor for non-interactive commits
-        # Git needs the commit message file to be modified, so we ensure it has content
-        fake_editor_script = self.home_path / "fake_git_editor.sh"
-        fake_editor_script.write_text(
-            "#!/bin/sh\n"
-            "# If the file is empty or only has comments, add a default message\n"
-            'if ! grep -q "^[^#]" "$1" 2>/dev/null; then\n'
-            '  echo "Test commit" > "$1"\n'
-            "fi\n"
-        )
-        fake_editor_script.chmod(0o755)
-        self.env["GIT_EDITOR"] = str(fake_editor_script)
-
-    def run_command(
-        self, cmd: list[str], check: bool = True, cwd: Optional[Path] = None
-    ):
-        """Runs a generic command within the isolated environment."""
-        working_dir = cwd if cwd is not None else self.tmp_path
-        return subprocess.run(
-            cmd,
-            cwd=working_dir,
-            env=self.env,
-            capture_output=True,
-            text=True,
-            check=check,
-        )
-
-    def tmux(self, tmux_args: list[str], check: bool = True):
-        """
-        Runs a tmux command targeting our isolated server.
-        It explicitly uses the '-S' flag for clarity and robustness.
-        """
-        base_cmd = ["tmux", "-S", str(self.socket_path)]
-        return self.run_command(base_cmd + tmux_args, check=check)
-
-
 @pytest.fixture
 def isolated_tmux_server(tmp_path: Path) -> Generator[TmuxEnvironment, None, None]:
     """
@@ -406,25 +691,94 @@ def isolated_tmux_server(tmp_path: Path) -> Generator[TmuxEnvironment, None, Non
     3. Yields the environment manager to the test function.
     4. After the test runs, it kills the isolated tmux server for cleanup.
     """
-    # 1. Setup
+    skip_if_backend_unavailable("tmux")
     test_env = TmuxEnvironment(tmp_path)
-
-    # Start the dedicated tmux server with a new session
-    # -d runs in detached mode (doesn't attach to the session)
-    # -s names the session "test"
-    test_env.tmux(["new-session", "-d", "-s", "test"], check=True)
-
-    # 2. Yield control to the test function
+    test_env.start_server()
     yield test_env
+    test_env.stop_server()
 
-    # 3. Teardown
-    # Kill the isolated server after the test is complete.
-    # This will also clean up the socket file
-    test_env.tmux(["kill-server"], check=False)
 
-    # Clean up the socket file if it still exists
-    if test_env.socket_path.exists():
-        test_env.socket_path.unlink()
+@pytest.fixture
+def isolated_wezterm_server(
+    tmp_path: Path,
+) -> Generator[WezTermEnvironment, None, None]:
+    """
+    A pytest fixture that provides a WezTerm environment for a single test.
+
+    Note: WezTerm doesn't support fully isolated servers like tmux sockets,
+    so this creates a dedicated workspace for isolation. Requires WezTerm
+    to be running.
+    """
+    skip_if_backend_unavailable("wezterm")
+    test_env = WezTermEnvironment(tmp_path)
+    test_env.start_server()
+    yield test_env
+    test_env.stop_server()
+
+
+def pytest_addoption(parser):
+    """Add --backend option to pytest."""
+    parser.addoption(
+        "--backend",
+        action="store",
+        default=None,
+        help="Multiplexer backend to test: tmux, wezterm, or both (comma-separated)",
+    )
+
+
+def get_test_backends(config) -> list[str]:
+    """
+    Determine which backends to test based on config/environment.
+
+    Priority:
+    1. --backend command line option
+    2. WORKMUX_TEST_BACKEND environment variable
+    3. Default to tmux
+    """
+    # Check command line option
+    backend_opt = config.getoption("--backend") if config else None
+    if backend_opt:
+        return [b.strip() for b in backend_opt.split(",")]
+
+    # Check environment variable
+    env_backend = os.environ.get("WORKMUX_TEST_BACKEND")
+    if env_backend:
+        return [b.strip() for b in env_backend.split(",")]
+
+    # Default to tmux
+    return ["tmux"]
+
+
+def pytest_generate_tests(metafunc):
+    """Dynamically parametrize mux_server fixture based on config."""
+    if "mux_server" in metafunc.fixturenames:
+        backends = get_test_backends(metafunc.config)
+        metafunc.parametrize("mux_server", backends, indirect=True)
+
+
+@pytest.fixture
+def mux_server(request, tmp_path: Path) -> Generator[MuxEnvironment, None, None]:
+    """
+    Parameterized fixture for running tests with different multiplexer backends.
+
+    Configure via:
+    - Command line: pytest --backend=wezterm
+    - Environment: WORKMUX_TEST_BACKEND=wezterm pytest
+    - Multiple backends: --backend=tmux,wezterm or WORKMUX_TEST_BACKEND=tmux,wezterm
+
+    Tests using this fixture will run once per enabled backend.
+    """
+    backend = request.param
+    skip_if_backend_unavailable(backend)
+
+    if backend == "tmux":
+        test_env = TmuxEnvironment(tmp_path)
+    else:
+        test_env = WezTermEnvironment(tmp_path)
+
+    test_env.start_server()
+    yield test_env
+    test_env.stop_server()
 
 
 def setup_git_repo(path: Path, env_vars: Optional[dict] = None):
@@ -469,7 +823,7 @@ def setup_git_repo(path: Path, env_vars: Optional[dict] = None):
 
 
 @pytest.fixture
-def repo_path(isolated_tmux_server: "TmuxEnvironment") -> Path:
+def repo_path(isolated_tmux_server: TmuxEnvironment) -> Path:
     """Initializes a git repo in the test env and returns its path."""
     path = isolated_tmux_server.tmp_path
     setup_git_repo(path, isolated_tmux_server.env)
@@ -477,7 +831,7 @@ def repo_path(isolated_tmux_server: "TmuxEnvironment") -> Path:
 
 
 @pytest.fixture
-def remote_repo_path(isolated_tmux_server: "TmuxEnvironment") -> Path:
+def remote_repo_path(isolated_tmux_server: TmuxEnvironment) -> Path:
     """Creates a bare git repo to act as a remote."""
     parent = isolated_tmux_server.tmp_path.parent
     remote_path = Path(tempfile.mkdtemp(prefix="remote_repo_", dir=parent))
@@ -541,7 +895,7 @@ def write_workmux_config(
     pre_merge: Optional[List[str]] = None,
     pre_remove: Optional[List[str]] = None,
     files: Optional[Dict[str, List[str]]] = None,
-    env: Optional[TmuxEnvironment] = None,
+    env: Optional[MuxEnvironment] = None,
     window_prefix: Optional[str] = None,
     agent: Optional[str] = None,
     merge_strategy: Optional[str] = None,
@@ -586,7 +940,7 @@ def write_workmux_config(
 
 
 def write_global_workmux_config(
-    env: TmuxEnvironment,
+    env: MuxEnvironment,
     panes: Optional[List[Dict[str, Any]]] = None,
     post_create: Optional[List[str]] = None,
     files: Optional[Dict[str, List[str]]] = None,
@@ -631,26 +985,26 @@ def get_window_name(branch_name: str) -> str:
 
 
 def run_workmux_command(
-    env: TmuxEnvironment,
+    env: MuxEnvironment,
     workmux_exe_path: Path,
     repo_path: Path,
     command: str,
-    pre_run_tmux_cmds: Optional[List[List[str]]] = None,
+    pre_run_mux_cmds: Optional[List[List[str]]] = None,
     expect_fail: bool = False,
     working_dir: Optional[Path] = None,
     stdin_input: Optional[str] = None,
 ) -> WorkmuxCommandResult:
     """
-    Helper to run a workmux command inside the isolated tmux session.
+    Helper to run a workmux command inside the isolated multiplexer session.
 
     Allows tests to optionally expect failure while still capturing stdout/stderr.
 
     Args:
-        env: The isolated tmux environment
+        env: The isolated multiplexer environment
         workmux_exe_path: Path to the workmux executable
         repo_path: Path to the git repository
         command: The workmux command to run (e.g., "add feature-branch")
-        pre_run_tmux_cmds: Optional list of tmux commands to run before the command
+        pre_run_mux_cmds: Optional list of mux commands to run before the command
         expect_fail: Whether the command is expected to fail (non-zero exit)
         working_dir: Optional directory to run the command from (defaults to repo_path)
         stdin_input: Optional text to pipe to the command's stdin
@@ -663,9 +1017,9 @@ def run_workmux_command(
         if f.exists():
             f.unlink()
 
-    if pre_run_tmux_cmds:
-        for cmd_args in pre_run_tmux_cmds:
-            env.tmux(cmd_args)
+    if pre_run_mux_cmds:
+        for cmd_args in pre_run_mux_cmds:
+            env.mux_command(cmd_args)
 
     workdir = working_dir if working_dir is not None else repo_path
     workdir_str = shlex.quote(str(workdir))
@@ -674,10 +1028,12 @@ def run_workmux_command(
     stderr_str = shlex.quote(str(stderr_file))
     exit_code_str = shlex.quote(str(exit_code_file))
 
-    # Prepend the updated PATH to ensure fake commands (like gh) are found.
-    # The shell in the existing tmux pane does not automatically pick up
-    # changes from `tmux set-environment -g`.
-    path_str = shlex.quote(env.env["PATH"])
+    # Build env vars to pass to the command
+    env_vars = [f"PATH={shlex.quote(env.env['PATH'])}"]
+    if "WORKMUX_BACKEND" in env.env:
+        env_vars.append(f"WORKMUX_BACKEND={shlex.quote(env.env['WORKMUX_BACKEND'])}")
+
+    env_str = " ".join(env_vars)
 
     # Handle stdin piping via printf
     pipe_cmd = ""
@@ -687,17 +1043,16 @@ def run_workmux_command(
     workmux_cmd = (
         f"cd {workdir_str} && "
         f"{pipe_cmd}"
-        f"env PATH={path_str} {exe_str} {command} "
+        f"env {env_str} {exe_str} {command} "
         f"> {stdout_str} 2> {stderr_str}; "
         f"echo $? > {exit_code_str}"
     )
 
-    env.tmux(["send-keys", "-t", "test:", workmux_cmd, "C-m"])
+    env.send_keys("test:", workmux_cmd, enter=True)
 
     if not poll_until(exit_code_file.exists, timeout=5.0):
         # Capture pane content for debugging
-        pane_result = env.tmux(["capture-pane", "-t", "test:", "-p"])
-        pane_content = pane_result.stdout if pane_result.stdout else "(empty)"
+        pane_content = env.capture_pane("test") or "(empty)"
         raise AssertionError(
             f"workmux command did not complete in time\nPane content:\n{pane_content}"
         )
@@ -723,26 +1078,26 @@ def run_workmux_command(
 
 
 def run_workmux_add(
-    env: TmuxEnvironment,
+    env: MuxEnvironment,
     workmux_exe_path: Path,
     repo_path: Path,
     branch_name: str,
-    pre_run_tmux_cmds: Optional[List[List[str]]] = None,
+    pre_run_mux_cmds: Optional[List[List[str]]] = None,
     *,
     base: Optional[str] = None,
     background: bool = False,
 ) -> None:
     """
-    Helper to run `workmux add` command inside the isolated tmux session.
+    Helper to run `workmux add` command inside the isolated multiplexer session.
 
     Asserts that the command completes successfully.
 
     Args:
-        env: The isolated tmux environment
+        env: The isolated multiplexer environment
         workmux_exe_path: Path to the workmux executable
         repo_path: Path to the git repository
         branch_name: Name of the branch/worktree to create
-        pre_run_tmux_cmds: Optional list of tmux commands to run before workmux add
+        pre_run_mux_cmds: Optional list of mux commands to run before workmux add
         base: Optional base branch for the new worktree (passed as `--base`)
         background: If True, pass `--background` so the window is created without focus
     """
@@ -759,12 +1114,12 @@ def run_workmux_add(
         workmux_exe_path,
         repo_path,
         command,
-        pre_run_tmux_cmds=pre_run_tmux_cmds,
+        pre_run_mux_cmds=pre_run_mux_cmds,
     )
 
 
 def run_workmux_open(
-    env: TmuxEnvironment,
+    env: MuxEnvironment,
     workmux_exe_path: Path,
     repo_path: Path,
     branch_name: Optional[str] = None,
@@ -774,12 +1129,12 @@ def run_workmux_open(
     new_window: bool = False,
     prompt: Optional[str] = None,
     prompt_file: Optional[Path] = None,
-    pre_run_tmux_cmds: Optional[List[List[str]]] = None,
+    pre_run_mux_cmds: Optional[List[List[str]]] = None,
     expect_fail: bool = False,
     working_dir: Optional[Path] = None,
 ) -> WorkmuxCommandResult:
     """
-    Helper to run `workmux open` command inside the isolated tmux session.
+    Helper to run `workmux open` command inside the isolated multiplexer session.
 
     Returns the command result so tests can assert on stdout/stderr.
 
@@ -809,13 +1164,13 @@ def run_workmux_open(
         workmux_exe_path,
         repo_path,
         f"open{name_part}{flag_str}",
-        pre_run_tmux_cmds=pre_run_tmux_cmds,
+        pre_run_mux_cmds=pre_run_mux_cmds,
         expect_fail=expect_fail,
         working_dir=working_dir,
     )
 
 
-def create_commit(env: TmuxEnvironment, path: Path, message: str):
+def create_commit(env: MuxEnvironment, path: Path, message: str):
     """Creates and commits a file within the test env at a specific path."""
     (path / f"file_for_{message.replace(' ', '_').replace(':', '')}.txt").write_text(
         f"content for {message}"
@@ -830,7 +1185,7 @@ def create_dirty_file(path: Path, filename: str = "dirty.txt"):
 
 
 def run_workmux_remove(
-    env: TmuxEnvironment,
+    env: MuxEnvironment,
     workmux_exe_path: Path,
     repo_path: Path,
     branch_name: Optional[str] = None,
@@ -843,13 +1198,13 @@ def run_workmux_remove(
     from_window: Optional[str] = None,
 ) -> None:
     """
-    Helper to run `workmux remove` command inside the isolated tmux session.
+    Helper to run `workmux remove` command inside the isolated multiplexer session.
 
-    Uses tmux run-shell -b to avoid hanging when remove kills its own window.
+    Uses background execution to avoid hanging when remove kills its own window.
     Asserts that the command completes successfully unless expect_fail is True.
 
     Args:
-        env: The isolated tmux environment
+        env: The isolated multiplexer environment
         workmux_exe_path: Path to the workmux executable
         repo_path: Path to the git repository
         branch_name: Optional name of the branch/worktree to remove (omit to auto-detect from current branch)
@@ -859,7 +1214,7 @@ def run_workmux_remove(
         all: Whether to use --all flag to remove all worktrees
         user_input: Optional string to pipe to stdin (e.g., 'y' for confirmation)
         expect_fail: If True, asserts the command fails (non-zero exit code)
-        from_window: Optional tmux window name to run the command from (useful for testing remove from within worktree window)
+        from_window: Optional window name to run the command from (useful for testing remove from within worktree window)
     """
     stdout_file = env.tmp_path / "workmux_remove_stdout.txt"
     stderr_file = env.tmp_path / "workmux_remove_stderr.txt"
@@ -898,7 +1253,7 @@ def run_workmux_remove(
             f"echo $? > {exit_code_file}"
         )
 
-    env.tmux(["run-shell", "-b", remove_script])
+    env.run_shell_background(remove_script)
 
     # Wait for command to complete (longer timeout for --gone which runs git fetch)
     assert poll_until(exit_code_file.exists, timeout=15.0), (
@@ -921,7 +1276,7 @@ def run_workmux_remove(
 
 
 def run_workmux_merge(
-    env: TmuxEnvironment,
+    env: MuxEnvironment,
     workmux_exe_path: Path,
     repo_path: Path,
     branch_name: Optional[str] = None,
@@ -936,13 +1291,13 @@ def run_workmux_merge(
     from_window: Optional[str] = None,
 ) -> None:
     """
-    Helper to run `workmux merge` command inside the isolated tmux session.
+    Helper to run `workmux merge` command inside the isolated multiplexer session.
 
-    Uses tmux run-shell -b to avoid hanging when merge kills its own window.
+    Uses background execution to avoid hanging when merge kills its own window.
     Asserts that the command completes successfully unless expect_fail is True.
 
     Args:
-        env: The isolated tmux environment
+        env: The isolated multiplexer environment
         workmux_exe_path: Path to the workmux executable
         repo_path: Path to the git repository
         branch_name: Optional name of the branch to merge (omit to auto-detect from current branch)
@@ -954,7 +1309,7 @@ def run_workmux_merge(
         no_verify: Whether to use --no-verify flag (skip pre-merge hooks)
         notification: Whether to use --notification flag (show system notification)
         expect_fail: If True, asserts the command fails (non-zero exit code)
-        from_window: Optional tmux window name to run the command from
+        from_window: Optional window name to run the command from
     """
     stdout_file = env.tmp_path / "workmux_merge_stdout.txt"
     stderr_file = env.tmp_path / "workmux_merge_stderr.txt"
@@ -997,7 +1352,7 @@ def run_workmux_merge(
         f"echo $? > {exit_code_file}"
     )
 
-    env.tmux(["run-shell", "-b", merge_script])
+    env.run_shell_background(merge_script)
 
     assert poll_until(exit_code_file.exists, timeout=10.0), (
         "workmux merge did not complete in time"
@@ -1019,7 +1374,7 @@ def run_workmux_merge(
 
 
 def install_fake_gh_cli(
-    env: TmuxEnvironment,
+    env: MuxEnvironment,
     pr_number: int,
     json_response: Optional[Dict[str, Any]] = None,
     stderr: str = "",
@@ -1029,7 +1384,7 @@ def install_fake_gh_cli(
     Creates a fake 'gh' command that responds to 'pr view <number> --json' with controlled output.
 
     Args:
-        env: The isolated tmux environment
+        env: The isolated multiplexer environment
         pr_number: The PR number to respond to
         json_response: Dict containing the PR data to return as JSON (or None to return error)
         stderr: Error message to output to stderr
@@ -1075,8 +1430,8 @@ exit 1
     # Add the bin directory to PATH
     new_path = f"{bin_dir}:{env.env.get('PATH', '')}"
     env.env["PATH"] = new_path
-    # CRITICAL: Also set PATH in the tmux session so workmux can find the fake gh
-    env.tmux(["set-environment", "-g", "PATH", new_path])
+    # Set PATH in the multiplexer session so workmux can find the fake gh
+    env.set_session_env("PATH", new_path)
 
 
 def pytest_report_teststatus(report):
