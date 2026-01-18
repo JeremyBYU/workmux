@@ -7,6 +7,7 @@ pub mod handshake;
 pub mod tmux;
 pub mod types;
 pub mod util;
+pub mod wezterm;
 
 use anyhow::Result;
 use std::collections::HashSet;
@@ -246,9 +247,6 @@ pub fn detect_backend(config: &Config) -> BackendType {
 pub fn create_backend(backend_type: BackendType) -> Arc<dyn Multiplexer> {
     match backend_type {
         BackendType::Tmux => Arc::new(TmuxBackend::new()),
-        BackendType::WezTerm => {
-            // WezTerm backend not yet implemented
-            panic!("WezTerm backend is not yet available")
-        }
+        BackendType::WezTerm => Arc::new(wezterm::WezTermBackend::new()),
     }
 }
