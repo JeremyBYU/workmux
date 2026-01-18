@@ -163,6 +163,11 @@ pub struct Config {
     /// Dashboard actions configuration
     #[serde(default)]
     pub dashboard: DashboardConfig,
+
+    /// Terminal multiplexer backend to use ("tmux" or "wezterm")
+    /// Can be overridden by WORKMUX_BACKEND environment variable
+    #[serde(default)]
+    pub backend: Option<String>,
 }
 
 /// Configuration for a single tmux pane
@@ -461,6 +466,7 @@ impl Config {
             panes,
             status_format,
             auto_name,
+            backend,
         );
 
         // Special case: worktree_naming (project wins if not default)
