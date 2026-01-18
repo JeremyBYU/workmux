@@ -336,6 +336,10 @@ enum Commands {
         /// Open diff view directly for the current worktree
         #[arg(long, short = 'd')]
         diff: bool,
+
+        /// Show agents from all workspaces (WezTerm only)
+        #[arg(long, short = 'a')]
+        all: bool,
     },
 
     /// Claude Code integration commands
@@ -452,7 +456,11 @@ pub fn run() -> Result<()> {
         Commands::Init => crate::config::Config::init(),
         Commands::Docs => command::docs::run(),
         Commands::Changelog => command::changelog::run(),
-        Commands::Dashboard { preview_size, diff } => command::dashboard::run(preview_size, diff),
+        Commands::Dashboard {
+            preview_size,
+            diff,
+            all,
+        } => command::dashboard::run(preview_size, diff, all),
         Commands::Claude { command } => match command {
             ClaudeCommands::Prune => prune_claude_config(),
         },

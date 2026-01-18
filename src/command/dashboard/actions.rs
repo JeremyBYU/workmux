@@ -19,6 +19,7 @@ pub enum Action {
     // Dashboard commands
     CycleSortMode,
     ToggleStaleFilter,
+    ToggleAllWorkspaces,
     EnterInputMode,
     ExitInputMode,
     ScrollPreviewUp,
@@ -105,8 +106,12 @@ pub fn apply_action(app: &mut App, action: Action) -> bool {
             app.toggle_stale_filter();
             false
         }
+        Action::ToggleAllWorkspaces => {
+            app.toggle_all_workspaces();
+            false
+        }
         Action::EnterInputMode => {
-            if app.table_state.selected().is_some() && !app.agents.is_empty() {
+            if app.selected_agent().is_some() {
                 app.input_mode = true;
             }
             false

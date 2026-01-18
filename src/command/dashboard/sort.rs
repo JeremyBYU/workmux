@@ -1,8 +1,8 @@
 //! Sort mode logic for the dashboard agent list.
 
-use crate::cmd::Cmd;
+use crate::multiplexer::Multiplexer;
 
-const TMUX_SORT_MODE_VAR: &str = "@workmux_sort_mode";
+const SETTING_SORT_MODE: &str = "sort_mode";
 
 /// Available sort modes for the agent list
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -39,7 +39,7 @@ impl SortMode {
         }
     }
 
-    /// Convert to string for tmux storage
+    /// Convert to string for storage
     fn as_str(&self) -> &'static str {
         match self {
             SortMode::Priority => "priority",
@@ -49,7 +49,7 @@ impl SortMode {
         }
     }
 
-    /// Parse from tmux storage string
+    /// Parse from storage string
     fn from_str(s: &str) -> Self {
         match s.trim().to_lowercase().as_str() {
             "project" => SortMode::Project,
@@ -59,21 +59,15 @@ impl SortMode {
         }
     }
 
-    /// Load sort mode from tmux global variable
-    pub fn load_from_tmux() -> Self {
-        Cmd::new("tmux")
-            .args(&["show-option", "-gqv", TMUX_SORT_MODE_VAR])
-            .run_and_capture_stdout()
-            .ok()
-            .filter(|s| !s.is_empty())
+    /// Load sort mode from multiplexer settings
+    pub fn load(mux: &dyn Multiplexer) -> Self {
+        mux.load_setting(SETTING_SORT_MODE)
             .map(|s| Self::from_str(&s))
             .unwrap_or_default()
     }
 
-    /// Save sort mode to tmux global variable
-    pub fn save_to_tmux(&self) {
-        let _ = Cmd::new("tmux")
-            .args(&["set-option", "-g", TMUX_SORT_MODE_VAR, self.as_str()])
-            .run();
+    /// Save sort mode to multiplexer settings
+    pub fn save(&self, mux: &dyn Multiplexer) {
+        let _ = mux.save_setting(SETTING_SORT_MODE, self.as_str());
     }
 }
