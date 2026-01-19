@@ -1,5 +1,10 @@
-"""Regression test for PR #17 - terminal echo preservation after pane handshake."""
+"""Regression test for PR #17 - terminal echo preservation after pane handshake.
 
+This test is tmux-specific because it configures default-shell and uses
+send-keys in ways that are not portable to WezTerm.
+"""
+
+import pytest
 from pathlib import Path
 
 from .conftest import (
@@ -11,6 +16,7 @@ from .conftest import (
 )
 
 
+@pytest.mark.tmux_only
 def test_terminal_echo_is_enabled_after_handshake(
     isolated_tmux_server: TmuxEnvironment,
     workmux_exe_path: Path,

@@ -153,6 +153,26 @@ class MuxEnvironment(ABC):
         """Set an environment variable in the multiplexer session."""
         pass
 
+    @abstractmethod
+    def kill_window(self, window_name: str) -> None:
+        """Kill/close a specific window by name."""
+        pass
+
+    @abstractmethod
+    def get_current_window(self) -> Optional[str]:
+        """Get the name of the currently focused window."""
+        pass
+
+    @abstractmethod
+    def select_window(self, window_name: str) -> None:
+        """Switch focus to a specific window by name."""
+        pass
+
+    @abstractmethod
+    def new_window(self, name: Optional[str] = None) -> None:
+        """Create a new window/tab with optional name."""
+        pass
+
 
 class TmuxEnvironment(MuxEnvironment):
     """
@@ -229,6 +249,34 @@ class TmuxEnvironment(MuxEnvironment):
         """Set environment variable in tmux session."""
         self.mux_command(["set-environment", "-g", key, value])
 
+    def kill_window(self, window_name: str) -> None:
+        """Kill a tmux window by name. Raises if window doesn't exist."""
+        result = self.mux_command(["kill-window", "-t", window_name], check=False)
+        if result.returncode != 0:
+            raise RuntimeError(f"Window '{window_name}' not found: {result.stderr}")
+
+    def get_current_window(self) -> Optional[str]:
+        """Get the name of the currently active tmux window."""
+        result = self.mux_command(
+            ["display-message", "-p", "#{window_name}"], check=False
+        )
+        if result.returncode == 0:
+            return result.stdout.strip()
+        return None
+
+    def select_window(self, window_name: str) -> None:
+        """Switch focus to a tmux window by name. Raises if window doesn't exist."""
+        result = self.mux_command(["select-window", "-t", window_name], check=False)
+        if result.returncode != 0:
+            raise RuntimeError(f"Window '{window_name}' not found: {result.stderr}")
+
+    def new_window(self, name: Optional[str] = None) -> None:
+        """Create a new tmux window with optional name."""
+        args = ["new-window"]
+        if name:
+            args.extend(["-n", name])
+        self.mux_command(args)
+
 
 class WezTermEnvironment(MuxEnvironment):
     """
@@ -281,8 +329,14 @@ class WezTermEnvironment(MuxEnvironment):
         )
 
     def stop_server(self) -> None:
-        """Clean up all panes created during the test."""
-        for pane_id in reversed(self._created_pane_ids):
+        """Clean up all panes in the test workspace.
+
+        Workmux commands spawn additional tabs/panes that aren't tracked
+        in _created_pane_ids, so we clean up everything in our workspace.
+        """
+        # Get all panes in our workspace (includes those created by workmux)
+        for pane in self._list_panes():
+            pane_id = str(pane["pane_id"])
             self.run_command(
                 ["wezterm", "cli", "kill-pane", "--pane-id", pane_id],
                 check=False,
@@ -359,6 +413,75 @@ class WezTermEnvironment(MuxEnvironment):
     def set_session_env(self, key: str, value: str) -> None:
         """Set environment variable via shell export."""
         self.send_keys("test:", f"export {key}={repr(value)}", enter=True)
+
+    def kill_window(self, window_name: str) -> None:
+        """Kill a WezTerm tab by its title. Kills ALL panes in the tab."""
+        panes = self._list_panes()
+        matching_panes = [p for p in panes if p.get("tab_title") == window_name]
+
+        if not matching_panes:
+            raise RuntimeError(f"Window '{window_name}' not found in workspace")
+
+        # Kill all panes in reverse order (last pane first, like Rust code)
+        for pane in reversed(matching_panes):
+            self.mux_command(["kill-pane", "--pane-id", str(pane["pane_id"])])
+
+    def get_current_window(self) -> Optional[str]:
+        """Get the tab title of the currently focused pane in our workspace.
+
+        Uses wezterm cli list-clients to find the focused pane, then maps
+        it to a tab title if it belongs to our test workspace.
+        """
+        # Get the globally focused pane ID
+        result = self.run_command(
+            ["wezterm", "cli", "list-clients", "--format", "json"], check=False
+        )
+        if result.returncode != 0 or not result.stdout.strip():
+            return None
+
+        clients = json.loads(result.stdout)
+        if not clients:
+            return None
+
+        focused_pane_id = clients[0].get("focused_pane_id")
+        if focused_pane_id is None:
+            return None
+
+        # Check if focused pane is in our workspace and get its tab title
+        for pane in self._list_panes():
+            if pane.get("pane_id") == focused_pane_id:
+                return pane.get("tab_title")
+
+        # Focused pane is not in our workspace
+        return None
+
+    def select_window(self, window_name: str) -> None:
+        """Switch focus to a WezTerm tab by title. Raises if tab doesn't exist."""
+        pane = self._find_pane_by_tab_title(window_name)
+        if not pane:
+            raise RuntimeError(f"Window '{window_name}' not found in workspace")
+        pane_id = str(pane["pane_id"])
+        self.mux_command(["activate-pane", "--pane-id", pane_id])
+
+    def new_window(self, name: Optional[str] = None) -> None:
+        """Create a new WezTerm tab in the test workspace."""
+        result = self.run_command(
+            [
+                "wezterm",
+                "cli",
+                "spawn",
+                "--workspace",
+                self.workspace_name,
+                "--cwd",
+                str(self.tmp_path),
+            ],
+            check=True,
+        )
+        pane_id = result.stdout.strip()
+        if name:
+            self.run_command(
+                ["wezterm", "cli", "set-tab-title", "--pane-id", pane_id, name]
+            )
 
 
 def skip_if_backend_unavailable(backend: str):
@@ -612,9 +735,9 @@ class RepoBuilder:
 
 
 @pytest.fixture
-def repo_builder(isolated_tmux_server: TmuxEnvironment, repo_path: Path) -> RepoBuilder:
+def repo_builder(mux_server: MuxEnvironment, repo_path: Path) -> RepoBuilder:
     """Provides a RepoBuilder for declarative git setup in tests."""
-    return RepoBuilder(env=isolated_tmux_server, path=repo_path)
+    return RepoBuilder(env=mux_server, path=repo_path)
 
 
 # =============================================================================
@@ -649,9 +772,9 @@ class FakeAgentInstaller:
 
 
 @pytest.fixture
-def fake_agent_installer(isolated_tmux_server: TmuxEnvironment) -> FakeAgentInstaller:
+def fake_agent_installer(mux_server: MuxEnvironment) -> FakeAgentInstaller:
     """Provides a factory for installing fake agent commands."""
-    return FakeAgentInstaller(env=isolated_tmux_server)
+    return FakeAgentInstaller(env=mux_server)
 
 
 def slugify(text: str) -> str:
@@ -726,6 +849,14 @@ def pytest_addoption(parser):
     )
 
 
+def pytest_configure(config):
+    """Register custom markers."""
+    config.addinivalue_line(
+        "markers",
+        "tmux_only: mark test as tmux-specific (skipped for other backends)",
+    )
+
+
 def get_test_backends(config) -> list[str]:
     """
     Determine which backends to test based on config/environment.
@@ -750,9 +881,18 @@ def get_test_backends(config) -> list[str]:
 
 
 def pytest_generate_tests(metafunc):
-    """Dynamically parametrize mux_server fixture based on config."""
+    """Dynamically parametrize mux_server fixture based on config.
+
+    Tests marked with @pytest.mark.tmux_only will only run with tmux backend.
+    """
     if "mux_server" in metafunc.fixturenames:
-        backends = get_test_backends(metafunc.config)
+        # Check if test is marked tmux_only
+        tmux_only = metafunc.definition.get_closest_marker("tmux_only")
+        if tmux_only:
+            # Force tmux-only for this test
+            backends = ["tmux"]
+        else:
+            backends = get_test_backends(metafunc.config)
         metafunc.parametrize("mux_server", backends, indirect=True)
 
 
@@ -784,7 +924,7 @@ def mux_server(request, tmp_path: Path) -> Generator[MuxEnvironment, None, None]
 def setup_git_repo(path: Path, env_vars: Optional[dict] = None):
     """Initializes a git repository in the given path with an initial commit."""
     subprocess.run(
-        ["git", "init"], cwd=path, check=True, capture_output=True, env=env_vars
+        ["git", "init", "-b", "main"], cwd=path, check=True, capture_output=True, env=env_vars
     )
     # Configure git user for commits
     subprocess.run(
@@ -823,17 +963,31 @@ def setup_git_repo(path: Path, env_vars: Optional[dict] = None):
 
 
 @pytest.fixture
-def repo_path(isolated_tmux_server: TmuxEnvironment) -> Path:
-    """Initializes a git repo in the test env and returns its path."""
-    path = isolated_tmux_server.tmp_path
-    setup_git_repo(path, isolated_tmux_server.env)
+def repo_path(mux_server: MuxEnvironment) -> Path:
+    """Initializes a git repo in the test env and returns its path.
+
+    This fixture is backend-agnostic and will run tests against all
+    configured backends (tmux by default, or --backend=wezterm).
+    """
+    path = mux_server.tmp_path
+    setup_git_repo(path, mux_server.env)
     return path
 
 
+# Backward compatibility alias - tests using mux_repo_path will continue to work
 @pytest.fixture
-def remote_repo_path(isolated_tmux_server: TmuxEnvironment) -> Path:
-    """Creates a bare git repo to act as a remote."""
-    parent = isolated_tmux_server.tmp_path.parent
+def mux_repo_path(repo_path: Path) -> Path:
+    """Alias for repo_path - for backward compatibility."""
+    return repo_path
+
+
+@pytest.fixture
+def remote_repo_path(mux_server: MuxEnvironment) -> Path:
+    """Creates a bare git repo to act as a remote.
+
+    This fixture is backend-agnostic.
+    """
+    parent = mux_server.tmp_path.parent
     remote_path = Path(tempfile.mkdtemp(prefix="remote_repo_", dir=parent))
     subprocess.run(
         ["git", "init", "--bare"],
@@ -842,6 +996,13 @@ def remote_repo_path(isolated_tmux_server: TmuxEnvironment) -> Path:
         capture_output=True,
     )
     return remote_path
+
+
+# Backward compatibility alias
+@pytest.fixture
+def mux_remote_repo_path(remote_repo_path: Path) -> Path:
+    """Alias for remote_repo_path - for backward compatibility."""
+    return remote_repo_path
 
 
 def poll_until(
@@ -1032,6 +1193,10 @@ def run_workmux_command(
     env_vars = [f"PATH={shlex.quote(env.env['PATH'])}"]
     if "WORKMUX_BACKEND" in env.env:
         env_vars.append(f"WORKMUX_BACKEND={shlex.quote(env.env['WORKMUX_BACKEND'])}")
+    if "TMPDIR" in env.env:
+        env_vars.append(f"TMPDIR={shlex.quote(env.env['TMPDIR'])}")
+    if "HOME" in env.env:
+        env_vars.append(f"HOME={shlex.quote(env.env['HOME'])}")
 
     env_str = " ".join(env_vars)
 
@@ -1238,6 +1403,7 @@ def run_workmux_remove(
             repo_path, from_window.replace(DEFAULT_WINDOW_PREFIX, "")
         )
         remove_script = (
+            f"export WORKMUX_BACKEND={env.backend_name} && "
             f"cd {worktree_path} && "
             f"{input_cmd}"
             f"{workmux_exe_path} remove {force_flag}{keep_branch_flag}{gone_flag}{all_flag}{branch_arg} "
@@ -1246,6 +1412,7 @@ def run_workmux_remove(
         )
     else:
         remove_script = (
+            f"export WORKMUX_BACKEND={env.backend_name} && "
             f"cd {repo_path} && "
             f"{input_cmd}"
             f"{workmux_exe_path} remove {force_flag}{keep_branch_flag}{gone_flag}{all_flag}{branch_arg} "
@@ -1345,7 +1512,14 @@ def run_workmux_merge(
     else:
         script_dir = repo_path
 
+    # Create a simple editor script for non-interactive git commits
+    editor_script = env.tmp_path / "git_editor.sh"
+    editor_script.write_text('#!/bin/sh\necho "Auto commit from test" > "$1"\n')
+    editor_script.chmod(0o755)
+
     merge_script = (
+        f"export WORKMUX_BACKEND={env.backend_name} && "
+        f"export GIT_EDITOR={shlex.quote(str(editor_script))} && "
         f"cd {script_dir} && "
         f"{workmux_exe_path} merge {flags_str} {branch_arg} "
         f"> {stdout_file} 2> {stderr_file}; "

@@ -1,5 +1,10 @@
-"""Tests for tmux pane-base-index configuration compatibility."""
+"""Tests for tmux pane-base-index configuration compatibility.
 
+These tests are tmux-specific because they test pane-base-index and
+base-index configuration options that only exist in tmux.
+"""
+
+import pytest
 from pathlib import Path
 
 
@@ -11,6 +16,7 @@ from .conftest import (
 )
 
 
+@pytest.mark.tmux_only
 def test_pane_base_index_1_works_with_pane_ids(
     isolated_tmux_server: TmuxEnvironment, workmux_exe_path: Path, repo_path: Path
 ):
@@ -55,6 +61,7 @@ def test_pane_base_index_1_works_with_pane_ids(
     assert len(pane_count) == 2, f"Expected 2 panes, got {len(pane_count)}"
 
 
+@pytest.mark.tmux_only
 def test_pane_base_index_1_with_multiple_panes(
     isolated_tmux_server: TmuxEnvironment, workmux_exe_path: Path, repo_path: Path
 ):
@@ -97,6 +104,7 @@ def test_pane_base_index_1_with_multiple_panes(
     assert len(pane_count) == 3, f"Expected 3 panes, got {len(pane_count)}"
 
 
+@pytest.mark.tmux_only
 def test_default_pane_base_index_0_works(
     isolated_tmux_server: TmuxEnvironment, workmux_exe_path: Path, repo_path: Path
 ):
