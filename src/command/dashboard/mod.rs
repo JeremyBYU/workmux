@@ -106,7 +106,7 @@ fn handle_mouse_event(app: &mut App, kind: MouseEventKind) {
     }
 }
 
-pub fn run(cli_preview_size: Option<u8>, open_diff: bool) -> Result<()> {
+pub fn run(cli_preview_size: Option<u8>, open_diff: bool, show_all: bool) -> Result<()> {
     let config = Config::load(None)?;
     let mux = create_backend(detect_backend(&config));
 
@@ -130,6 +130,9 @@ pub fn run(cli_preview_size: Option<u8>, open_diff: bool) -> Result<()> {
     if let Some(size) = cli_preview_size {
         app.preview_size = size;
     }
+
+    // Show all workspaces if requested
+    app.show_all_workspaces = show_all;
 
     // Open diff view for current worktree if requested
     if open_diff && let Some(ref current_path) = app.current_worktree {

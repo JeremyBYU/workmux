@@ -36,6 +36,7 @@ fn dashboard_normal_key(key: KeyEvent) -> Option<Action> {
         KeyCode::Char('p') => Some(Action::PeekSelected),
         KeyCode::Char('s') => Some(Action::CycleSortMode),
         KeyCode::Char('f') => Some(Action::ToggleStaleFilter),
+        KeyCode::Char('a') => Some(Action::ToggleAllWorkspaces),
         KeyCode::Char('i') => Some(Action::EnterInputMode),
         KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
             Some(Action::ScrollPreviewUp)
@@ -136,6 +137,7 @@ pub fn help_rows(ctx: Context) -> Vec<(&'static str, &'static str)> {
             ("p", "Peek agent (keep popup)"),
             ("s", "Cycle sort mode"),
             ("f", "Toggle stale filter"),
+            ("a", "Toggle all workspaces"),
             ("i", "Enter input mode"),
             ("Ctrl+u/d", "Scroll preview"),
             ("+/-", "Resize preview"),

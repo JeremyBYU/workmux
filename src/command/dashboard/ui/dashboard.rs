@@ -74,6 +74,21 @@ pub fn render_dashboard(f: &mut Frame, app: &mut App) {
             spans.push(Span::styled("all", Style::default().fg(Color::DarkGray)));
         }
 
+        // Workspace toggle
+        spans.extend(vec![
+            Span::raw("  "),
+            Span::styled("[a]", Style::default().fg(Color::Cyan)),
+            Span::raw(" ws: "),
+        ]);
+        if app.show_all_workspaces {
+            spans.push(Span::styled("all", Style::default().fg(Color::Green)));
+        } else {
+            spans.push(Span::styled(
+                "current",
+                Style::default().fg(Color::DarkGray),
+            ));
+        }
+
         spans.extend(vec![
             Span::raw("  "),
             Span::styled("[c]", Style::default().fg(Color::Green)),
@@ -240,53 +255,92 @@ fn render_table(f: &mut Frame, app: &mut App, area: Rect) {
         .clamp(4, 30) // min 4, max 30 (increased for base branch)
         + 1; // padding
 
-    let rows: Vec<Row> = row_data
-        .into_iter()
-        .map(
-            |(
-                jump_key,
-                project,
-                worktree_display,
-                is_main,
-                is_current,
-                git_spans,
-                status_text,
-                status_color,
-                duration,
-                title,
-            )| {
-                let worktree_style = if is_current {
-                    Style::default().fg(Color::White)
-                } else if is_main {
-                    Style::default().fg(Color::DarkGray)
+    // Build rows with workspace separators when showing all workspaces
+    let show_workspace_separators = app.has_multiple_workspaces();
+    let current_workspace = app.current_workspace.as_deref();
+
+    let mut rows: Vec<Row> = Vec::new();
+    let mut last_workspace: Option<String> = None;
+
+    for (
+        agent_idx,
+        (
+            jump_key,
+            project,
+            worktree_display,
+            is_main,
+            is_current,
+            git_spans,
+            status_text,
+            status_color,
+            duration,
+            title,
+        ),
+    ) in row_data.into_iter().enumerate()
+    {
+        // Get the workspace for this agent
+        let agent_workspace = app.agents.get(agent_idx).map(|a| a.session.as_str());
+
+        // Insert workspace separator if workspace changed
+        if show_workspace_separators && let Some(ws) = agent_workspace {
+            let workspace_changed = last_workspace.as_deref() != Some(ws);
+            if workspace_changed {
+                let is_current_ws = current_workspace == Some(ws);
+                let label = if is_current_ws {
+                    format!("─── {} (current) ", ws)
                 } else {
-                    Style::default()
+                    format!("─── {} ", ws)
                 };
-                // Convert git spans to a Line
-                let git_line = Line::from(
-                    git_spans
-                        .into_iter()
-                        .map(|(text, style)| Span::styled(text, style))
-                        .collect::<Vec<_>>(),
-                );
-                let row = Row::new(vec![
-                    Cell::from(jump_key).style(Style::default().fg(Color::Yellow)),
-                    Cell::from(project),
-                    Cell::from(worktree_display).style(worktree_style),
-                    Cell::from(git_line),
-                    Cell::from(status_text).style(Style::default().fg(status_color)),
-                    Cell::from(duration),
-                    Cell::from(title),
+
+                // Create separator row with muted style
+                let separator = Row::new(vec![
+                    Cell::from(""),
+                    Cell::from(Line::from(Span::styled(
+                        label,
+                        Style::default().fg(Color::DarkGray),
+                    ))),
+                    Cell::from(""),
+                    Cell::from(""),
+                    Cell::from(""),
+                    Cell::from(""),
+                    Cell::from(""),
                 ]);
-                // Subtle background for the active worktree row
-                if is_current {
-                    row.style(Style::default().bg(Color::Rgb(35, 40, 35)))
-                } else {
-                    row
-                }
-            },
-        )
-        .collect();
+                rows.push(separator);
+                last_workspace = Some(ws.to_string());
+            }
+        }
+
+        let worktree_style = if is_current {
+            Style::default().fg(Color::White)
+        } else if is_main {
+            Style::default().fg(Color::DarkGray)
+        } else {
+            Style::default()
+        };
+        // Convert git spans to a Line
+        let git_line = Line::from(
+            git_spans
+                .into_iter()
+                .map(|(text, style)| Span::styled(text, style))
+                .collect::<Vec<_>>(),
+        );
+        let row = Row::new(vec![
+            Cell::from(jump_key).style(Style::default().fg(Color::Yellow)),
+            Cell::from(project),
+            Cell::from(worktree_display).style(worktree_style),
+            Cell::from(git_line),
+            Cell::from(status_text).style(Style::default().fg(status_color)),
+            Cell::from(duration),
+            Cell::from(title),
+        ]);
+        // Subtle background for the active worktree row
+        let row = if is_current {
+            row.style(Style::default().bg(Color::Rgb(35, 40, 35)))
+        } else {
+            row
+        };
+        rows.push(row);
+    }
 
     let table = Table::new(
         rows,
@@ -309,27 +363,23 @@ fn render_table(f: &mut Frame, app: &mut App, area: Rect) {
 }
 
 fn render_preview(f: &mut Frame, app: &mut App, area: Rect) {
-    // Get info about the selected agent for the title
-    let selected_agent = app
-        .table_state
-        .selected()
-        .and_then(|idx| app.agents.get(idx));
+    // Extract worktree name from selected agent (releases borrow before mutations)
+    let worktree_name = app
+        .selected_agent()
+        .map(|a| app.extract_worktree_name(a).0);
+    let has_selected = worktree_name.is_some();
 
     let (title, title_style, border_style) = if app.input_mode {
-        let worktree_name = selected_agent
-            .map(|a| app.extract_worktree_name(a).0)
-            .unwrap_or_default();
         (
-            format!(" INPUT: {} ", worktree_name),
+            format!(" INPUT: {} ", worktree_name.as_deref().unwrap_or_default()),
             Style::default()
                 .fg(Color::Green)
                 .add_modifier(Modifier::BOLD),
             Style::default().fg(Color::Green),
         )
-    } else if let Some(agent) = selected_agent {
-        let worktree_name = app.extract_worktree_name(agent).0;
+    } else if let Some(name) = &worktree_name {
         (
-            format!(" Preview: {} ", worktree_name),
+            format!(" Preview: {} ", name),
             Style::default().fg(Color::Cyan),
             Style::default().fg(Color::DarkGray),
         )
@@ -353,8 +403,8 @@ fn render_preview(f: &mut Frame, app: &mut App, area: Rect) {
     app.preview_height = inner_area.height;
 
     // Get preview content or show placeholder
-    let (text, line_count) = match (&app.preview, selected_agent) {
-        (Some(preview), Some(_)) => {
+    let (text, line_count) = match (&app.preview, has_selected) {
+        (Some(preview), true) => {
             let trimmed = preview.trim_end();
             if trimmed.is_empty() {
                 (Text::raw("(empty output)"), 1u16)
@@ -373,8 +423,8 @@ fn render_preview(f: &mut Frame, app: &mut App, area: Rect) {
                 }
             }
         }
-        (None, Some(_)) => (Text::raw("(pane not available)"), 1),
-        (_, None) => (Text::raw("(no agent selected)"), 1),
+        (None, true) => (Text::raw("(pane not available)"), 1),
+        (_, false) => (Text::raw("(no agent selected)"), 1),
     };
 
     // Update line count for scroll calculations

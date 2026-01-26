@@ -44,7 +44,7 @@ pub struct App {
     pub agents: Vec<AgentPane>,
     pub table_state: TableState,
     /// Track the selected item by pane_id to preserve selection across reorders
-    selected_pane_id: Option<String>,
+    pub selected_pane_id: Option<String>,
     /// The directory from which the dashboard was launched (used to indicate the active worktree).
     pub current_worktree: Option<PathBuf>,
     pub stale_threshold_secs: u64,
@@ -82,6 +82,12 @@ pub struct App {
     pub hide_stale: bool,
     /// Whether to show the help overlay
     pub show_help: bool,
+    /// Whether to show agents from all workspaces/sessions
+    pub show_all_workspaces: bool,
+    /// Current workspace/session name (for sorting and filtering)
+    pub current_workspace: Option<String>,
+    /// Maps table row index to agent index (for workspace separators)
+    pub row_to_agent_idx: Vec<Option<usize>>,
     /// Preview pane size as percentage (1-90). Higher = larger preview.
     pub preview_size: u8,
     /// Monitors agents for stalls and interrupts
@@ -103,6 +109,9 @@ impl App {
         let preview_size = load_preview_size()
             .unwrap_or_else(|| config.dashboard.preview_size())
             .clamp(10, 90);
+
+        // Get the current workspace/session name for sorting priority
+        let current_workspace = mux.current_session();
 
         let mut app = Self {
             mux,
@@ -131,13 +140,17 @@ impl App {
             spinner_frame: 0,
             hide_stale: load_hide_stale(),
             show_help: false,
+            show_all_workspaces: false,
+            current_workspace,
+            row_to_agent_idx: Vec::new(),
             preview_size,
             agent_monitor: AgentMonitor::new(),
         };
         app.refresh();
-        // Select first item if available
+        // Select first item if available (refresh already builds the mapping)
         if !app.agents.is_empty() {
-            app.table_state.select(Some(0));
+            let first_row = app.agent_idx_to_row(0).unwrap_or(0);
+            app.table_state.select(Some(first_row));
             app.selected_pane_id = app.agents.first().map(|a| a.pane_id.clone());
         }
         // Initial preview fetch
@@ -147,8 +160,11 @@ impl App {
 
     pub fn refresh(&mut self) {
         // Load agents from StateStore with reconciliation against live pane state
+        // When show_all_workspaces is true, load from all instances (workspaces/sessions)
         self.agents = StateStore::new()
-            .and_then(|store| store.load_reconciled_agents(self.mux.as_ref()))
+            .and_then(|store| {
+                store.load_reconciled_agents(self.mux.as_ref(), self.show_all_workspaces)
+            })
             .unwrap_or_default();
 
         // Detect and handle stalled agents
@@ -174,6 +190,9 @@ impl App {
             });
         }
 
+        // Build row-to-agent mapping (must happen after sorting/filtering, before selection)
+        self.build_row_mapping();
+
         // Consume any pending git status updates from background thread
         while let Ok((path, status)) = self.git_rx.try_recv() {
             self.git_statuses.insert(path, status);
@@ -187,36 +206,31 @@ impl App {
 
         // Restore selection by pane_id to follow the item across reorders
         if let Some(ref pane_id) = self.selected_pane_id {
-            // Find the new index of the previously selected item
-            if let Some(new_idx) = self.agents.iter().position(|a| &a.pane_id == pane_id) {
-                self.table_state.select(Some(new_idx));
+            // Find the agent index, then convert to row index
+            if let Some(agent_idx) = self.agents.iter().position(|a| &a.pane_id == pane_id)
+                && let Some(row) = self.agent_idx_to_row(agent_idx)
+            {
+                self.table_state.select(Some(row));
             } else {
                 // Item was removed (filtered out or closed), keep selection in bounds
                 self.selected_pane_id = None;
                 if self.agents.is_empty() {
                     self.table_state.select(None);
-                } else if let Some(selected) = self.table_state.selected() {
-                    if selected >= self.agents.len() {
-                        self.table_state.select(Some(self.agents.len() - 1));
-                    }
-                    // Update selected_pane_id to the new selection
-                    if let Some(idx) = self.table_state.selected() {
-                        self.selected_pane_id = self.agents.get(idx).map(|a| a.pane_id.clone());
-                    }
+                } else {
+                    // Select the first selectable row
+                    let first_row = self.agent_idx_to_row(0).unwrap_or(0);
+                    self.table_state.select(Some(first_row));
+                    self.selected_pane_id = self.agents.first().map(|a| a.pane_id.clone());
                 }
             }
-        } else if let Some(selected) = self.table_state.selected() {
-            // No tracked pane_id but we have a selection - adjust if out of bounds
-            if selected >= self.agents.len() {
-                self.table_state.select(if self.agents.is_empty() {
-                    None
-                } else {
-                    Some(self.agents.len() - 1)
-                });
-            }
-            // Sync selected_pane_id to ensure we start tracking the current selection
-            if let Some(idx) = self.table_state.selected() {
-                self.selected_pane_id = self.agents.get(idx).map(|a| a.pane_id.clone());
+        } else if self.table_state.selected().is_some() {
+            // No tracked pane_id but we have a selection - select first agent
+            if self.agents.is_empty() {
+                self.table_state.select(None);
+            } else {
+                let first_row = self.agent_idx_to_row(0).unwrap_or(0);
+                self.table_state.select(Some(first_row));
+                self.selected_pane_id = self.agents.first().map(|a| a.pane_id.clone());
             }
         }
 
@@ -260,11 +274,7 @@ impl App {
     /// Update the preview for the currently selected agent.
     /// Only fetches if the selection has changed or preview is stale.
     pub fn update_preview(&mut self) {
-        let current_pane_id = self
-            .table_state
-            .selected()
-            .and_then(|idx| self.agents.get(idx))
-            .map(|agent| agent.pane_id.clone());
+        let current_pane_id = self.selected_agent().map(|agent| agent.pane_id.clone());
 
         // Only fetch if selection changed
         if current_pane_id != self.preview_pane_id {
@@ -285,11 +295,13 @@ impl App {
             .and_then(|pane_id| self.mux.capture_pane(pane_id, PREVIEW_LINES));
     }
 
-    /// Parse pane_id (e.g., "%0", "%10") to a number for proper ordering
+    /// Parse pane_id to a number for proper ordering.
+    /// Handles both tmux format (%42) and WezTerm format (42).
     fn parse_pane_id(pane_id: &str) -> u32 {
         pane_id
             .strip_prefix('%')
-            .and_then(|s| s.parse().ok())
+            .unwrap_or(pane_id)
+            .parse()
             .unwrap_or(u32::MAX)
     }
 
@@ -334,29 +346,48 @@ impl App {
 
         // Use sort_by_cached_key for better performance (calls key fn O(N) times vs O(N log N))
         // Include pane_id as final tiebreaker for stable ordering within groups
+        // When showing all workspaces, group by workspace first (current workspace first, then alphabetical)
+        let workspace_key = |a: &AgentPane| -> (u8, String) {
+            if !self.show_all_workspaces {
+                (0, String::new()) // Don't sort by workspace when not showing all
+            } else if self.current_workspace.as_deref() == Some(&a.session) {
+                (0, String::new()) // Current workspace first
+            } else {
+                (1, a.session.clone()) // Other workspaces alphabetically
+            }
+        };
+
         match self.sort_mode {
             SortMode::Priority => {
-                // Sort by priority, then by elapsed time (most recent first), then by pane_id
-                self.agents
-                    .sort_by_cached_key(|a| (get_priority(a), get_elapsed(a), pane_num(a)));
+                // Sort by workspace, then priority, then elapsed time, then pane_id
+                self.agents.sort_by_cached_key(|a| {
+                    (workspace_key(a), get_priority(a), get_elapsed(a), pane_num(a))
+                });
             }
             SortMode::Project => {
-                // Sort by project name first, then by status priority within each project
+                // Sort by workspace, then project name, then priority, then pane_id
                 self.agents.sort_by_cached_key(|a| {
-                    (Self::extract_project_name(a), get_priority(a), pane_num(a))
+                    (
+                        workspace_key(a),
+                        Self::extract_project_name(a),
+                        get_priority(a),
+                        pane_num(a),
+                    )
                 });
             }
             SortMode::Recency => {
+                // Sort by workspace, then elapsed time, then pane_id
                 self.agents
-                    .sort_by_cached_key(|a| (get_elapsed(a), pane_num(a)));
+                    .sort_by_cached_key(|a| (workspace_key(a), get_elapsed(a), pane_num(a)));
             }
             SortMode::Natural => {
-                self.agents.sort_by_cached_key(pane_num);
+                // Sort by workspace, then pane_id
+                self.agents.sort_by_cached_key(|a| (workspace_key(a), pane_num(a)));
             }
         }
     }
 
-    /// Cycle to the next sort mode, re-sort, and persist to tmux
+    /// Cycle to the next sort mode, re-sort, and persist
     pub fn cycle_sort_mode(&mut self) {
         self.sort_mode = self.sort_mode.next();
         self.sort_mode.save();
@@ -368,6 +399,93 @@ impl App {
         self.hide_stale = !self.hide_stale;
         save_hide_stale(self.hide_stale);
         self.refresh();
+    }
+
+    /// Toggle between showing current workspace only and all workspaces
+    pub fn toggle_all_workspaces(&mut self) {
+        self.show_all_workspaces = !self.show_all_workspaces;
+        self.refresh();
+    }
+
+    /// Check if there are multiple workspaces in the current agent list
+    pub fn has_multiple_workspaces(&self) -> bool {
+        if !self.show_all_workspaces {
+            return false;
+        }
+        let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
+        for agent in &self.agents {
+            seen.insert(&agent.session);
+            if seen.len() > 1 {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Build the row-to-agent mapping based on current agents and workspace separators.
+    /// Must be called after sorting/filtering agents and before accessing selection.
+    fn build_row_mapping(&mut self) {
+        self.row_to_agent_idx.clear();
+        if !self.has_multiple_workspaces() {
+            // No separators, direct 1:1 mapping
+            for idx in 0..self.agents.len() {
+                self.row_to_agent_idx.push(Some(idx));
+            }
+            return;
+        }
+
+        // With multiple workspaces, separators are inserted when workspace changes
+        let mut last_workspace: Option<&str> = None;
+        for (agent_idx, agent) in self.agents.iter().enumerate() {
+            if last_workspace != Some(&agent.session) {
+                self.row_to_agent_idx.push(None); // separator row
+                last_workspace = Some(&agent.session);
+            }
+            self.row_to_agent_idx.push(Some(agent_idx));
+        }
+    }
+
+    /// Convert an agent index to a table row index.
+    fn agent_idx_to_row(&self, agent_idx: usize) -> Option<usize> {
+        self.row_to_agent_idx
+            .iter()
+            .position(|&idx| idx == Some(agent_idx))
+    }
+
+    /// Get the currently selected agent, properly handling row-to-agent mapping.
+    pub fn selected_agent(&self) -> Option<&AgentPane> {
+        self.table_state
+            .selected()
+            .and_then(|row| self.row_to_agent_idx.get(row).copied().flatten())
+            .and_then(|agent_idx| self.agents.get(agent_idx))
+    }
+
+    /// Find the next selectable row (skipping separators), wrapping around.
+    fn next_selectable_row(&self, current: usize) -> usize {
+        if self.row_to_agent_idx.is_empty() {
+            return 0;
+        }
+        let total_rows = self.row_to_agent_idx.len();
+        let mut next = (current + 1) % total_rows;
+        // Skip separator rows (None entries)
+        while self.row_to_agent_idx.get(next).copied().flatten().is_none() && next != current {
+            next = (next + 1) % total_rows;
+        }
+        next
+    }
+
+    /// Find the previous selectable row (skipping separators), wrapping around.
+    fn prev_selectable_row(&self, current: usize) -> usize {
+        if self.row_to_agent_idx.is_empty() {
+            return 0;
+        }
+        let total_rows = self.row_to_agent_idx.len();
+        let mut prev = if current == 0 { total_rows - 1 } else { current - 1 };
+        // Skip separator rows (None entries)
+        while self.row_to_agent_idx.get(prev).copied().flatten().is_none() && prev != current {
+            prev = if prev == 0 { total_rows - 1 } else { prev - 1 };
+        }
+        prev
     }
 
     /// Increase preview size by 10% (max 90%)
@@ -386,18 +504,12 @@ impl App {
         if self.agents.is_empty() {
             return;
         }
-        let i = match self.table_state.selected() {
-            Some(i) => {
-                if i >= self.agents.len() - 1 {
-                    0
-                } else {
-                    i + 1
-                }
-            }
-            None => 0,
-        };
-        self.table_state.select(Some(i));
-        self.selected_pane_id = self.agents.get(i).map(|a| a.pane_id.clone());
+        let current = self.table_state.selected().unwrap_or(0);
+        let next_row = self.next_selectable_row(current);
+        self.table_state.select(Some(next_row));
+        if let Some(agent_idx) = self.row_to_agent_idx.get(next_row).copied().flatten() {
+            self.selected_pane_id = self.agents.get(agent_idx).map(|a| a.pane_id.clone());
+        }
         self.update_preview();
     }
 
@@ -405,44 +517,43 @@ impl App {
         if self.agents.is_empty() {
             return;
         }
-        let i = match self.table_state.selected() {
-            Some(i) => {
-                if i == 0 {
-                    self.agents.len() - 1
-                } else {
-                    i - 1
-                }
-            }
-            None => 0,
-        };
-        self.table_state.select(Some(i));
-        self.selected_pane_id = self.agents.get(i).map(|a| a.pane_id.clone());
+        let current = self.table_state.selected().unwrap_or(0);
+        let prev_row = self.prev_selectable_row(current);
+        self.table_state.select(Some(prev_row));
+        if let Some(agent_idx) = self.row_to_agent_idx.get(prev_row).copied().flatten() {
+            self.selected_pane_id = self.agents.get(agent_idx).map(|a| a.pane_id.clone());
+        }
         self.update_preview();
     }
 
     pub fn jump_to_selected(&mut self) {
-        if let Some(selected) = self.table_state.selected()
-            && let Some(agent) = self.agents.get(selected)
-        {
+        if let Some(agent) = self.selected_agent() {
+            let pane_id = agent.pane_id.clone();
             self.should_jump = true;
             // Jump to the specific pane
-            let _ = self.mux.switch_to_pane(&agent.pane_id);
+            let _ = self.mux.switch_to_pane(&pane_id);
         }
     }
 
-    pub fn jump_to_index(&mut self, index: usize) {
-        if index < self.agents.len() {
-            self.table_state.select(Some(index));
-            self.selected_pane_id = self.agents.get(index).map(|a| a.pane_id.clone());
+    pub fn jump_to_index(&mut self, agent_index: usize) {
+        if agent_index >= self.agents.len() {
+            return;
+        }
+        // Find the table row for this agent index
+        if let Some(row) = self
+            .row_to_agent_idx
+            .iter()
+            .position(|&idx| idx == Some(agent_index))
+        {
+            self.table_state.select(Some(row));
+            self.selected_pane_id = self.agents.get(agent_index).map(|a| a.pane_id.clone());
             self.jump_to_selected();
         }
     }
 
     pub fn peek_selected(&mut self) {
         // Switch to pane but keep popup open
-        if let Some(selected) = self.table_state.selected()
-            && let Some(agent) = self.agents.get(selected)
-        {
+        if let Some(agent) = self.selected_agent() {
             let _ = self.mux.switch_to_pane(&agent.pane_id);
             // Don't set should_jump - popup stays open
         }
@@ -450,9 +561,7 @@ impl App {
 
     /// Send a key to the selected agent's pane
     pub fn send_key_to_selected(&self, key: &str) {
-        if let Some(selected) = self.table_state.selected()
-            && let Some(agent) = self.agents.get(selected)
-        {
+        if let Some(agent) = self.selected_agent() {
             let _ = self.mux.send_key(&agent.pane_id, key);
         }
     }
@@ -891,14 +1000,11 @@ impl App {
     /// Load diff for the selected worktree
     /// - `branch_diff`: if true, diff against main branch; if false, diff HEAD (uncommitted)
     pub fn load_diff(&mut self, branch_diff: bool) {
-        let Some(selected) = self.table_state.selected() else {
-            return;
-        };
-        let Some(agent) = self.agents.get(selected) else {
+        let Some(agent) = self.selected_agent() else {
             return;
         };
 
-        let path = &agent.path;
+        let path = agent.path.clone();
         let pane_id = agent.pane_id.clone();
         let worktree_name = self.extract_worktree_name(agent).0;
 
@@ -906,7 +1012,7 @@ impl App {
             // Get the base branch from git status if available, fallback to "main"
             let base = self
                 .git_statuses
-                .get(path)
+                .get(&path)
                 .map(|s| s.base_branch.as_str())
                 .filter(|b| !b.is_empty())
                 .unwrap_or("main");
@@ -923,7 +1029,7 @@ impl App {
         // which reloads and parses them on demand via reload_unstaged_diff()
         let include_untracked = !branch_diff;
         let parse_hunks = false;
-        match get_diff_content(path, &diff_arg, include_untracked, parse_hunks) {
+        match get_diff_content(&path, &diff_arg, include_untracked, parse_hunks) {
             Ok((content, lines_added, lines_removed, hunks)) => {
                 let (content, line_count) = if content.trim().is_empty() {
                     let msg = if branch_diff {
@@ -942,7 +1048,7 @@ impl App {
                 let mut file_list = if !hunks.is_empty() {
                     extract_file_list(&hunks)
                 } else {
-                    get_file_list_numstat(path, &diff_arg, include_untracked)
+                    get_file_list_numstat(&path, &diff_arg, include_untracked)
                 };
                 map_file_offsets(&mut file_list, &parsed_lines);
 
@@ -1027,9 +1133,7 @@ impl App {
 
     /// Send commit action to the currently selected agent's pane (from dashboard view)
     pub fn send_commit_to_selected(&mut self) {
-        if let Some(selected) = self.table_state.selected()
-            && let Some(agent) = self.agents.get(selected)
-        {
+        if let Some(agent) = self.selected_agent() {
             let _ = self.mux.send_keys_to_agent(
                 &agent.pane_id,
                 self.config.dashboard.commit(),
@@ -1040,9 +1144,7 @@ impl App {
 
     /// Send merge action to the currently selected agent's pane (from dashboard view)
     pub fn trigger_merge_for_selected(&mut self) {
-        if let Some(selected) = self.table_state.selected()
-            && let Some(agent) = self.agents.get(selected)
-        {
+        if let Some(agent) = self.selected_agent() {
             let _ = self.mux.send_keys_to_agent(
                 &agent.pane_id,
                 self.config.dashboard.merge(),

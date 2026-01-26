@@ -144,18 +144,26 @@ impl StateStore {
     /// - **PID validation**: Pane was closed and recycled (stored PID != live PID)
     /// - **Command comparison**: Agent exited within pane (foreground command changed)
     ///
+    /// When `all_instances` is true, loads agents from all workspaces/sessions
+    /// (skips instance filtering but still filters by backend).
+    ///
     /// Returns only valid agents; removes stale state files.
     pub fn load_reconciled_agents(
         &self,
         mux: &dyn crate::multiplexer::Multiplexer,
+        all_instances: bool,
     ) -> Result<Vec<crate::multiplexer::AgentPane>> {
         let mut valid_agents = Vec::new();
         let backend = mux.name();
         let instance = mux.instance_id();
 
         for state in self.list_all_agents()? {
-            // Skip agents from other backends/instances
-            if state.pane_key.backend != backend || state.pane_key.instance != instance {
+            // Always skip agents from other backends (tmux vs wezterm)
+            if state.pane_key.backend != backend {
+                continue;
+            }
+            // Skip agents from other instances unless all_instances is requested
+            if !all_instances && state.pane_key.instance != instance {
                 continue;
             }
 
